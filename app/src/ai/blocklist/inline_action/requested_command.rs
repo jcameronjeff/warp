@@ -50,12 +50,16 @@ use crate::ai::blocklist::inline_action::inline_action_header::{
     ExpandedConfig, HeaderConfig, INLINE_ACTION_HORIZONTAL_PADDING, InteractionMode,
     RightClickConfig,
 };
+use crate::ai::blocklist::inline_action::mcp_widget_card::render_mcp_widget_card;
 use crate::ai::blocklist::model::{AIBlockModel, AIBlockModelHelper};
 use crate::ai::blocklist::{
     AIBlock, BlocklistAIActionEvent, BlocklistAIActionModel, BlocklistAIHistoryModel,
     ClientIdentifiers,
 };
 use crate::ai::mcp::TemplatableMCPServerManager;
+#[cfg(not(target_family = "wasm"))]
+use crate::ai::mcp::ui_widget::open_target_for;
+use crate::ai::mcp::ui_widget::{McpUiWidget, McpUiWidgetSource, extract_widgets};
 use crate::cmd_or_ctrl_shift;
 use crate::code::editor::view::{CodeEditorEvent, CodeEditorRenderOptions, CodeEditorView};
 use crate::editor::InteractionState;
@@ -70,7 +74,9 @@ use crate::ui_components::json_tree::{
     ToggleStringFn, render_json_tree,
 };
 use crate::util::bindings::keybinding_name_to_keystroke;
-use crate::view_components::action_button::{ButtonSize, KeystrokeSource, NakedTheme};
+use crate::view_components::action_button::{
+    ActionButton, ButtonSize, KeystrokeSource, NakedTheme,
+};
 use crate::view_components::compactible_action_button::{
     CompactibleActionButton, LARGE_SIZE_SWITCH_THRESHOLD, MEDIUM_SIZE_SWITCH_THRESHOLD,
     RenderCompactibleActionButton, SMALL_SIZE_SWITCH_THRESHOLD,
@@ -85,6 +91,7 @@ const REQUESTED_COMMAND_REJECT_LABEL: &str = "Reject";
 const REQUESTED_COMMAND_ACCEPT_LABEL: &str = "Run";
 const REQUESTED_COMMAND_EDIT_LABEL: &str = "Edit";
 const REQUESTED_COMMAND_MINIMIZE_LABEL: &str = "Done";
+const OPEN_MCP_WIDGET_LABEL: &str = "Open widget";
 
 const LOADING_MESSAGE: &str = "Generating command...";
 const COMMAND_WAITING_FOR_USER_MESSAGE: &str = "OK if I run this command and read the output?";
@@ -194,6 +201,10 @@ pub(crate) enum McpRenderable {
     Tree(serde_json::Value),
     Error(String),
     Cancelled,
+    /// The result carried neither structured content nor text. Rendering a tree here would
+    /// produce an empty-string row, which is noise next to whatever content did come back
+    /// (an MCP app widget, say).
+    Empty,
 }
 
 /// Normalizes a `CallMCPToolResult` into a `McpRenderable` for display.
@@ -218,7 +229,9 @@ pub(crate) fn mcp_result_to_renderable(result: &CallMCPToolResult) -> McpRendera
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if text.is_empty() {
+                McpRenderable::Empty
+            } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                 McpRenderable::Tree(v)
             } else {
                 McpRenderable::Tree(serde_json::Value::String(text))
@@ -301,6 +314,8 @@ pub enum RequestedCommandViewAction {
     },
     /// Copy the currently selected MCP tree text to the clipboard.
     CopyMcpSelection,
+    /// Open the MCP app widget from this tool's result in the default browser.
+    OpenMcpWidget,
     /// Dismiss the MCP JSON tree right-click context menu.
     CloseMcpContextMenu,
 }
@@ -373,6 +388,8 @@ pub struct RequestedCommandView {
     // The MCP tool name is kept separately from the formatted command text so
     // headers never need to parse a presentation label to recover identity.
     mcp_tool_name: Option<String>,
+    // Opens the MCP app widget carried by this tool's result, when there is one.
+    open_mcp_widget_button: ViewHandle<ActionButton>,
 }
 
 impl RequestedCommandView {
@@ -439,6 +456,16 @@ impl RequestedCommandView {
             Arc::new(NakedTheme),
             ctx,
         );
+
+        let open_mcp_widget_button = ctx.add_typed_action_view(|_ctx| {
+            ActionButton::new(OPEN_MCP_WIDGET_LABEL, NakedTheme)
+                .with_icon(Icon::LinkExternal)
+                .with_size(ButtonSize::InlineActionHeader)
+                .with_tooltip("Open this MCP app widget in your browser")
+                .on_click(|ctx| {
+                    ctx.dispatch_typed_action(RequestedCommandViewAction::OpenMcpWidget);
+                })
+        });
 
         let is_finished = action_model
             .as_ref(ctx)
@@ -598,6 +625,7 @@ impl RequestedCommandView {
             cancel_button,
             edit_button,
             minimize_button,
+            open_mcp_widget_button,
             accept_and_autoexecute_split_button,
             is_accept_split_button_menu_open: false,
             accept_split_button_menu: accept_menu,
@@ -1159,6 +1187,57 @@ impl RequestedCommandView {
         self.mcp_server_id
             .as_ref()
             .and_then(|id| TemplatableMCPServerManager::get_mcp_name(id, app))
+    }
+
+    /// Extracts the MCP app widgets carried by a finished tool result.
+    ///
+    /// Only the first widget is rendered: a result carrying several is vanishingly rare, and
+    /// each card needs its own persistent button view, which is built once in `new`.
+    fn mcp_widget(&self, result: &CallMCPToolResult, app: &AppContext) -> Option<McpUiWidget> {
+        if !FeatureFlag::McpUiWidgets.is_enabled() {
+            return None;
+        }
+        let CallMCPToolResult::Success { result } = result else {
+            return None;
+        };
+
+        let source = McpUiWidgetSource {
+            server_name: self.mcp_server_name(app),
+            tool_name: self.mcp_tool_name.clone(),
+        };
+        let mut widgets = extract_widgets(result, &source);
+        if widgets.len() > 1 {
+            log::debug!(
+                "MCP tool result carried {} widgets; rendering the first",
+                widgets.len()
+            );
+        }
+        (!widgets.is_empty()).then(|| widgets.swap_remove(0))
+    }
+
+    /// Opens this tool result's MCP app widget externally, staging inline HTML into a file
+    /// first. Resolution happens here rather than at render time so no file is written per
+    /// frame.
+    #[cfg(not(target_family = "wasm"))]
+    fn open_mcp_widget(&self, ctx: &warpui::AppContext) {
+        let Some(result) = self
+            .action_model
+            .as_ref(ctx)
+            .get_action_result(&self.action_id)
+        else {
+            return;
+        };
+        let AIAgentActionResultType::CallMCPTool(mcp_result) = &result.result else {
+            return;
+        };
+        let Some(widget) = self.mcp_widget(mcp_result, ctx) else {
+            return;
+        };
+
+        match open_target_for(&widget) {
+            Ok(target) => ctx.open_url(&target),
+            Err(e) => log::warn!("Failed to prepare MCP widget for opening: {e:#}"),
+        }
     }
 
     /// Builds the blocked/confirmation title for an MCP tool call, surfacing
@@ -1735,8 +1814,22 @@ impl View for RequestedCommandView {
                             .finish(),
                     );
 
+                    if let Some(widget) = self.mcp_widget(result, app) {
+                        tree_column.add_child(render_mcp_widget_card(
+                            &widget,
+                            &self.open_mcp_widget_button,
+                            app,
+                        ));
+                        tree_column.add_child(
+                            Container::new(Empty::new().finish())
+                                .with_padding_top(8.)
+                                .finish(),
+                        );
+                    }
+
                     let renderable = mcp_result_to_renderable(result);
                     let response_element: Box<dyn Element> = match renderable {
+                        McpRenderable::Empty => Empty::new().finish(),
                         McpRenderable::Tree(value) => {
                             let on_toggle_resp: Arc<ToggleFn> = Arc::new(|ctx, path, _depth| {
                                 ctx.dispatch_typed_action(
@@ -2148,6 +2241,10 @@ impl TypedActionView for RequestedCommandView {
                 {
                     ctx.clipboard().write(ClipboardContent::plain_text(text));
                 }
+            }
+            RequestedCommandViewAction::OpenMcpWidget => {
+                #[cfg(not(target_family = "wasm"))]
+                self.open_mcp_widget(ctx);
             }
             RequestedCommandViewAction::CloseMcpContextMenu => {
                 self.mcp_context_menu_open = false;
