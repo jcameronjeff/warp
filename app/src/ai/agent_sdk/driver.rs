@@ -4277,6 +4277,7 @@ impl AgentDriver {
                 }
                 CLIAgentSessionsModelEvent::Started { .. }
                 | CLIAgentSessionsModelEvent::InputSessionChanged { .. }
+                | CLIAgentSessionsModelEvent::McpUiWidgetsUpdated { .. }
                 | CLIAgentSessionsModelEvent::Ended { .. } => {}
             });
     }

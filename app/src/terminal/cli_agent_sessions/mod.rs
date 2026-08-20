@@ -2,17 +2,22 @@ pub mod event;
 pub mod listener;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod plugin_manager;
+#[cfg(not(target_family = "wasm"))]
+mod transcript;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use event::{CLIAgentEvent, CLIAgentEventSource, CLIAgentEventType};
+use warp_core::features::FeatureFlag;
 use warpui::r#async::SpawnedFutureHandle;
 use warpui::{Entity, EntityId, ModelContext, ModelHandle, SingletonEntity};
 
 use self::listener::CLIAgentSessionListener;
 use super::CLIAgent;
 use crate::ai::blocklist::InputConfig;
+use crate::ai::mcp::ui_widget::{McpUiWidget, McpUiWidgetSource};
 
 /// How long to wait, after observing a synthesized Ctrl-C write to a working
 /// CLI agent session's PTY, for further plugin activity before concluding the
@@ -305,6 +310,11 @@ pub enum CLIAgentSessionsModelEvent {
         terminal_view_id: EntityId,
         agent: CLIAgent,
     },
+    /// MCP app widgets were recovered from the session's transcript.
+    McpUiWidgetsUpdated {
+        terminal_view_id: EntityId,
+        agent: CLIAgent,
+    },
 }
 
 impl CLIAgentSessionsModelEvent {
@@ -323,6 +333,9 @@ impl CLIAgentSessionsModelEvent {
                 terminal_view_id, ..
             }
             | CLIAgentSessionsModelEvent::SessionUpdated {
+                terminal_view_id, ..
+            }
+            | CLIAgentSessionsModelEvent::McpUiWidgetsUpdated {
                 terminal_view_id, ..
             } => *terminal_view_id,
         }
@@ -350,6 +363,25 @@ struct CtrlCCancelState {
     armed_token: Option<u64>,
 }
 
+/// Per-session MCP app widget state. Kept separate from `CLIAgentSession` because it is
+/// recovered client-side by tailing the agent's transcript rather than reported by the plugin
+/// protocol, in the same spirit as [`CtrlCCancelState`].
+#[derive(Default)]
+struct McpWidgetState {
+    /// Widgets recovered so far, oldest first.
+    widgets: Vec<McpUiWidget>,
+    /// Transcript last reported by the plugin. Changing path resets `scan_offset`.
+    transcript_path: Option<PathBuf>,
+    /// Bytes of `transcript_path` already scanned.
+    scan_offset: u64,
+    /// Guards against overlapping scans: `tool_complete` can fire several times a second, and
+    /// two scans starting from the same offset would duplicate every widget between them.
+    scan_in_flight: bool,
+    /// MCP tool calls seen so far, keyed by transcript tool-use id. Carried across scans
+    /// because a call and its result can land in different batches.
+    tool_sources: HashMap<String, McpUiWidgetSource>,
+}
+
 /// Singleton model that tracks pane-scoped CLI agent state and plugin-enriched session context.
 pub struct CLIAgentSessionsModel {
     sessions: HashMap<EntityId, CLIAgentSession>,
@@ -361,6 +393,8 @@ pub struct CLIAgentSessionsModel {
     /// Source of `CtrlCCancelState::armed_token` values. Monotonically increasing;
     /// never reused, so a stale callback can never alias a newer window.
     next_ctrl_c_token: u64,
+    /// MCP app widget state, keyed by terminal view. See [`McpWidgetState`].
+    mcp_widget_state: HashMap<EntityId, McpWidgetState>,
 }
 
 impl Entity for CLIAgentSessionsModel {
@@ -376,6 +410,7 @@ impl CLIAgentSessionsModel {
             plugin_auto_failures: HashSet::new(),
             ctrl_c_cancel_state: HashMap::new(),
             next_ctrl_c_token: 0,
+            mcp_widget_state: HashMap::new(),
         }
     }
 
@@ -459,6 +494,7 @@ impl CLIAgentSessionsModel {
     pub fn remove_session(&mut self, terminal_view_id: EntityId, ctx: &mut ModelContext<Self>) {
         self.abort_pending_cancel(terminal_view_id);
         self.ctrl_c_cancel_state.remove(&terminal_view_id);
+        self.mcp_widget_state.remove(&terminal_view_id);
         if let Some(session) = self.sessions.remove(&terminal_view_id) {
             ctx.emit(CLIAgentSessionsModelEvent::Ended {
                 terminal_view_id,
@@ -532,6 +568,90 @@ impl CLIAgentSessionsModel {
                 agent: session.agent,
             });
         }
+
+        #[cfg(not(target_family = "wasm"))]
+        if matches!(
+            event_type,
+            CLIAgentEventType::ToolComplete | CLIAgentEventType::Stop
+        ) {
+            self.scan_transcript_for_mcp_widgets(
+                terminal_view_id,
+                event.payload.transcript_path.as_deref(),
+                ctx,
+            );
+        }
+    }
+
+    /// MCP app widgets recovered from this terminal's CLI agent transcript.
+    pub fn mcp_ui_widgets(&self, terminal_view_id: EntityId) -> &[McpUiWidget] {
+        self.mcp_widget_state
+            .get(&terminal_view_id)
+            .map(|state| state.widgets.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// Tails the agent's transcript for MCP app widgets the plugin protocol cannot report.
+    ///
+    /// Reading happens on the background executor; a scan already in flight wins and this call
+    /// is dropped, because the next tool completion will pick up whatever it missed.
+    #[cfg(not(target_family = "wasm"))]
+    fn scan_transcript_for_mcp_widgets(
+        &mut self,
+        terminal_view_id: EntityId,
+        transcript_path: Option<&str>,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        if !FeatureFlag::McpUiWidgets.is_enabled() {
+            return;
+        }
+
+        let state = self.mcp_widget_state.entry(terminal_view_id).or_default();
+        if let Some(path) = transcript_path.map(PathBuf::from)
+            && state.transcript_path.as_deref() != Some(path.as_path())
+        {
+            state.transcript_path = Some(path);
+            state.scan_offset = 0;
+            state.tool_sources.clear();
+        }
+        let (Some(path), false) = (state.transcript_path.clone(), state.scan_in_flight) else {
+            return;
+        };
+        let offset = state.scan_offset;
+        let mut tool_sources = std::mem::take(&mut state.tool_sources);
+        state.scan_in_flight = true;
+
+        ctx.spawn(
+            async move {
+                match transcript::read_entries_since(&path, offset) {
+                    Ok((new_offset, entries)) => {
+                        let widgets = transcript::widgets_from_entries(&entries, &mut tool_sources);
+                        (new_offset, tool_sources, widgets)
+                    }
+                    Err(e) => {
+                        log::warn!("Failed to tail CLI agent transcript: {e:#}");
+                        (offset, tool_sources, Vec::new())
+                    }
+                }
+            },
+            move |model, (new_offset, tool_sources, widgets), ctx| {
+                let Some(state) = model.mcp_widget_state.get_mut(&terminal_view_id) else {
+                    return;
+                };
+                state.scan_in_flight = false;
+                state.scan_offset = new_offset;
+                state.tool_sources = tool_sources;
+                if widgets.is_empty() {
+                    return;
+                }
+                state.widgets.extend(widgets);
+                if let Some(agent) = model.sessions.get(&terminal_view_id).map(|s| s.agent) {
+                    ctx.emit(CLIAgentSessionsModelEvent::McpUiWidgetsUpdated {
+                        terminal_view_id,
+                        agent,
+                    });
+                }
+            },
+        );
     }
 
     /// Observes a Ctrl-C byte (`0x03`) written to this session's PTY.

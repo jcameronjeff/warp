@@ -32,6 +32,8 @@ use crate::ai::block_context::BlockContext;
 use crate::global_resource_handles::GlobalResourceHandlesProvider;
 pub(crate) mod docker_sandbox;
 mod link_detection;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod mcp_widget_block;
 mod open_in_warp;
 mod pane_impl;
 mod passive_suggestions;
@@ -182,6 +184,8 @@ use warpui::{
 
 use self::link_detection::HighlightedLinkOption;
 pub use self::link_detection::{GridHighlightedLink, RichContentLink, RichContentLinkTooltipInfo};
+#[cfg(not(target_family = "wasm"))]
+use self::mcp_widget_block::{McpWidgetBlock, McpWidgetBlockEvent};
 use super::available_shells::AvailableShell;
 use super::block_list_viewport::FindMatchScrollLocation;
 use super::event::SshLoginStatus;
@@ -2720,6 +2724,13 @@ pub struct TerminalView {
     /// The child views that represent rich content. These can be inserted into the block list with
     /// the `insert_rich_content` helper function.
     rich_content_views: Vec<RichContent>,
+    /// Block-list card holding MCP app widgets recovered from the CLI agent running in this
+    /// pane. Created lazily on the first widget and reused for later ones.
+    #[cfg(not(target_family = "wasm"))]
+    mcp_widget_block: Option<ViewHandle<McpWidgetBlock>>,
+    /// How many of the session's widgets `mcp_widget_block` already shows.
+    #[cfg(not(target_family = "wasm"))]
+    shown_mcp_widget_count: usize,
     pending_user_query_view_id: Option<EntityId>,
     pending_user_query_kind: Option<PendingUserQueryKind>,
     queued_prompt_callback: Option<ConversationFinishedCallback>,
@@ -4390,6 +4401,10 @@ impl TerminalView {
             block_filter_editor,
             active_filter_editor_block_index: None,
             rich_content_views: Vec::new(),
+            #[cfg(not(target_family = "wasm"))]
+            mcp_widget_block: None,
+            #[cfg(not(target_family = "wasm"))]
+            shown_mcp_widget_count: 0,
             pending_user_query_view_id: None,
             pending_user_query_kind: None,
             queued_prompt_callback: None,
@@ -13481,6 +13496,12 @@ impl TerminalView {
                     active_block.set_trim_trailing_blank_rows(false);
                 }
             }
+            #[cfg(not(target_family = "wasm"))]
+            CLIAgentSessionsModelEvent::McpUiWidgetsUpdated {
+                terminal_view_id, ..
+            } if *terminal_view_id == self.view_id => {
+                self.sync_mcp_widget_block(ctx);
+            }
             _ => {}
         }
         if event.terminal_view_id() == self.view_id
@@ -15294,6 +15315,64 @@ impl TerminalView {
         }
 
         self.update_input_prompt_suggestions_banner_state(ctx);
+        ctx.notify();
+    }
+
+    /// Mirrors the session's recovered MCP app widgets into a block-list card, creating the
+    /// block on first sight and appending to it afterwards.
+    #[cfg(not(target_family = "wasm"))]
+    fn sync_mcp_widget_block(&mut self, ctx: &mut ViewContext<Self>) {
+        let widgets = CLIAgentSessionsModel::as_ref(ctx)
+            .mcp_ui_widgets(self.view_id)
+            .to_vec();
+        if widgets.is_empty() {
+            return;
+        }
+
+        if let Some(block) = self.mcp_widget_block.clone() {
+            let already_shown = self.shown_mcp_widget_count;
+            let new_widgets = widgets[already_shown.min(widgets.len())..].to_vec();
+            if new_widgets.is_empty() {
+                return;
+            }
+            self.shown_mcp_widget_count = widgets.len();
+            block.update(ctx, |block, ctx| block.add_widgets(new_widgets, ctx));
+            ctx.notify();
+            return;
+        }
+
+        self.shown_mcp_widget_count = widgets.len();
+        let block = ctx.add_typed_action_view(|ctx| McpWidgetBlock::new(widgets, ctx));
+        ctx.subscribe_to_view(&block, |view, block, event, ctx| match event {
+            McpWidgetBlockEvent::Close => view.remove_mcp_widget_block(block.clone(), ctx),
+        });
+        self.mcp_widget_block = Some(block.clone());
+        self.insert_rich_content(
+            Some(RichContentType::McpWidgetBlock),
+            block,
+            Some(RichContentMetadata::McpWidgetBlock),
+            RichContentInsertionPosition::Append {
+                insert_below_long_running_block: true,
+            },
+            ctx,
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn remove_mcp_widget_block(
+        &mut self,
+        block_handle: ViewHandle<McpWidgetBlock>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let block_id = block_handle.id();
+        self.rich_content_views
+            .retain(|rich_content| rich_content.view_id() != block_id);
+        self.model
+            .lock()
+            .block_list_mut()
+            .remove_rich_content(block_id);
+        self.mcp_widget_block = None;
+        self.shown_mcp_widget_count = 0;
         ctx.notify();
     }
 
