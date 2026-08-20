@@ -923,6 +923,11 @@ pub enum FeatureFlag {
     /// a flat pretty-printed blob.
     McpJsonTreeView,
 
+    /// Surfaces MCP app widgets (UI resources returned by MCP tools) as a native
+    /// card in agent-mode tool results and in `claude` terminal sessions, with an
+    /// action to open the widget in the default browser.
+    McpUiWidgets,
+
     /// Renders supported solid box-drawing characters (`U+2500..=U+257F`)
     /// procedurally as cell-filling rectangles instead of from the font,
     /// eliminating seams between adjacent box-drawing cells in the terminal.
@@ -1046,6 +1051,7 @@ pub const DOGFOOD_FLAGS: &[FeatureFlag] = &[
     FeatureFlag::JupyterNotebookRendering,
     FeatureFlag::MultiLevelOrchestration,
     FeatureFlag::McpJsonTreeView,
+    FeatureFlag::McpUiWidgets,
     FeatureFlag::BoxDrawingGlyphs,
     FeatureFlag::PricingTransparency,
     FeatureFlag::PeriodicHandoffCheckpoints,

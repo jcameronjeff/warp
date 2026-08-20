@@ -1,5 +1,6 @@
 pub mod manager;
 pub mod templatable_manager;
+pub mod ui_widget;
 
 #[cfg(not(target_family = "wasm"))]
 use std::collections::HashMap;
